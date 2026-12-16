@@ -3,7 +3,7 @@ name: Build OpenWrt OEC
 on:
   workflow_dispatch:
   push:
-    branches: ['build/oec-ax88179a-20261216']
+    branches: ['build/oec-ax88179a-tun-20261216']
     paths: ['.github/workflows/build-oec.yml']
 
 permissions:
@@ -97,6 +97,7 @@ jobs:
           CONFIG_PACKAGE_ttyd=y
           CONFIG_PACKAGE_luci-app-ttyd=y
 
+          CONFIG_PACKAGE_kmod-tun=y
           CONFIG_PACKAGE_kmod-wireguard=y
           CONFIG_PACKAGE_wireguard-tools=y
           CONFIG_PACKAGE_luci-proto-wireguard=y
@@ -137,7 +138,7 @@ jobs:
             wpad-basic-mbedtls \
             iw iwinfo luci luci-i18n-base-zh-cn \
             ttyd luci-app-ttyd \
-            kmod-wireguard wireguard-tools \
+            kmod-tun kmod-wireguard wireguard-tools \
             luci-proto-wireguard \
             block-mount kmod-fs-ext4 kmod-fs-vfat \
             kmod-nft-tproxy kmod-inet-diag kmod-netlink-diag \
