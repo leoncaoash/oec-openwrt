@@ -2,6 +2,9 @@ name: Build OpenWrt OEC
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['build/oec-ax88179a-20261216']
+    paths: ['.github/workflows/build-oec.yml']
 
 permissions:
   contents: read
@@ -43,7 +46,8 @@ jobs:
           test -s ../project/files/rk3566-onething-edge-cube.dts
           test -s ../project/files/etc/uci-defaults/99-oec-network
 
-          cat ../project/files/oec.mk >> target/linux/rockchip/image/armv8.mk
+          sed '/^[[:space:]]*DEVICE_PACKAGES[[:space:]]/s/ kmod-rtw88-8822bu / kmod-usb-net-asix-ax88179 kmod-usb-net-cdc-ncm /' \
+            ../project/files/oec.mk >> target/linux/rockchip/image/armv8.mk
 
           mkdir -p files/etc/uci-defaults
           cp ../project/files/etc/uci-defaults/99-oec-network \
@@ -60,7 +64,6 @@ jobs:
           ./scripts/feeds install luci-i18n-base-zh-cn
           ./scripts/feeds install luci-app-ttyd
           ./scripts/feeds install ttyd
-          ./scripts/feeds install zerotier
           ./scripts/feeds install luci-proto-wireguard
           for p in bash curl ruby ruby-yaml unzip; do
             ./scripts/feeds install "$p" || true
@@ -82,7 +85,8 @@ jobs:
           CONFIG_TARGET_ROOTFS_PARTSIZE=256
 
           CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
-          CONFIG_PACKAGE_kmod-rtw88-8822bu=y
+          CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
           CONFIG_PACKAGE_wpad-basic-mbedtls=y
           CONFIG_PACKAGE_iw=y
           CONFIG_PACKAGE_iwinfo=y
@@ -96,7 +100,6 @@ jobs:
           CONFIG_PACKAGE_kmod-wireguard=y
           CONFIG_PACKAGE_wireguard-tools=y
           CONFIG_PACKAGE_luci-proto-wireguard=y
-          CONFIG_PACKAGE_zerotier=y
 
           CONFIG_PACKAGE_block-mount=y
           CONFIG_PACKAGE_kmod-fs-ext4=y
@@ -122,14 +125,20 @@ jobs:
 
           make defconfig
 
+          if grep -Eq '^CONFIG_PACKAGE_(zerotier|kmod-rtw88-8822bu)=y$' .config; then
+            echo "Unexpected package in OEC configuration"
+            exit 1
+          fi
+
           for package in \
             kmod-usb-net-rtl8152 \
-            kmod-rtw88-8822bu \
+            kmod-usb-net-asix-ax88179 \
+            kmod-usb-net-cdc-ncm \
             wpad-basic-mbedtls \
             iw iwinfo luci luci-i18n-base-zh-cn \
             ttyd luci-app-ttyd \
             kmod-wireguard wireguard-tools \
-            luci-proto-wireguard zerotier \
+            luci-proto-wireguard \
             block-mount kmod-fs-ext4 kmod-fs-vfat \
             kmod-nft-tproxy kmod-inet-diag kmod-netlink-diag \
             kmod-nf-conntrack-netlink \
