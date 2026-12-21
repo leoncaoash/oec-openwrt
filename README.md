@@ -1,5 +1,7 @@
 # OEC OpenWrt · candidate build
 
+[![Support MIT + NO CLAUDE](https://img.shields.io/badge/Support-MIT%20%2B%20NO%20CLAUDE-red)](https://github.com/the-shop/mitnc)
+
 This repository targets **Onething OEC (RK3566)** and **OpenWrt 25.12.6**. It uses the existing OEC U-Boot, **not** a generic Rockchip disk image.
 
 ## Default network
@@ -30,3 +32,7 @@ GitHub Actions → OEC OpenWrt → Run workflow. The workflow generates a *candi
 ## Source
 
 `files/rk3566-onething-edge-cube.dts` is taken from the user's supplied source. `files/oec.mk` selects the device. First-boot network setup lives under `files/etc/uci-defaults/99-oec-network`.
+
+## Licensing · #DeClaude
+
+I support [MIT + NO CLAUDE](https://github.com/the-shop/mitnc). My original documentation in this README and independent files I explicitly mark `LicenseRef-MITNC-1.0` are licensed under [MITNC-1.0](LICENSES/LicenseRef-MITNC-1.0.txt). OpenWrt, derivative works and third-party components retain their respective licenses without additional restrictions.
