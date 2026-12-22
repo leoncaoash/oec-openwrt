@@ -1,0 +1,617 @@
+name: OEC 11 ARM64 USB diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/oec-v11-20261222']
+    paths: ['.github/workflows/oec11.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build-oec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout OEC project
+        uses: actions/checkout@v4
+        with:
+          path: project
+
+      - name: Checkout OpenWrt 25.12.6
+        uses: actions/checkout@v4
+        with:
+          repository: openwrt/openwrt
+          ref: v25.12.6
+          path: openwrt
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison gawk gcc-multilib gettext git \
+            libncurses-dev libssl-dev libelf-dev python3 python3-setuptools \
+            python3-yaml python3-requests rsync unzip zlib1g-dev file wget \
+            swig time xsltproc zstd curl ca-certificates device-tree-compiler
+
+      - name: Prepare OEC device
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          test -s ../project/files/oec.mk
+          test -s ../project/files/rk3566-onething-edge-cube.dts
+          test -s ../project/files/etc/uci-defaults/99-oec-network
+
+          sed '/^[[:space:]]*DEVICE_PACKAGES[[:space:]]/s/ kmod-rtw88-8822bu / kmod-usb-net-asix-ax88179 kmod-usb-net-cdc-ncm /' \
+            ../project/files/oec.mk >> target/linux/rockchip/image/armv8.mk
+
+          mkdir -p files/etc/uci-defaults
+          cp ../project/files/etc/uci-defaults/99-oec-network \
+             files/etc/uci-defaults/
+          chmod +x files/etc/uci-defaults/99-oec-network
+          sh -n files/etc/uci-defaults/99-oec-network
+
+      
+      - name: Update package feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          git clone --depth=1 https://github.com/vernesong/OpenClash.git /tmp/ocsrc
+          cp -a /tmp/ocsrc/luci-app-openclash package/
+          ./scripts/feeds install -a
+          p=files/etc/uci-defaults/99-oec-network
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          #!/bin/sh
+          uci -q batch <<'EOF'
+          set network.lan=interface
+          set network.lan.proto='static'
+          set network.lan.device='eth1'
+          set network.lan.ipaddr='192.168.88.1'
+          set network.lan.netmask='255.255.255.0'
+          set network.lan.ip6assign='60'
+          set network.wan=interface
+          set network.wan.proto='dhcp'
+          set network.wan.device='eth0'
+          set network.wan6=interface
+          set network.wan6.device='@wan'
+          set network.wan6.proto='dhcpv6'
+          set dhcp.lan=dhcp
+          set dhcp.lan.interface='lan'
+          set dhcp.lan.start='100'
+          set dhcp.lan.limit='150'
+          set dhcp.lan.leasetime='12h'
+          set dhcp.lan.ignore='0'
+          set dhcp.lan.ra='server'
+          set dhcp.lan.dhcpv6='server'
+          set dhcp.wan=dhcp
+          set dhcp.wan.interface='wan'
+          set dhcp.wan.ignore='1'
+          set system.@system[0].zonename='Asia/Shanghai'
+          set system.@system[0].timezone='CST-8'
+          set system.@system[0].log_size='512'
+          set firewall.oec_admin=rule
+          set firewall.oec_admin.name='OEC private upstream'
+          set firewall.oec_admin.src='wan'
+          set firewall.oec_admin.proto='tcp'
+          set firewall.oec_admin.family='ipv4'
+          set firewall.oec_admin.dest_port='22 80 443'
+          set firewall.oec_admin.target='ACCEPT'
+          set firewall.oec_admin.enabled='0'
+          set firewall.oec_admin.src_ip='192.168.0.0/16 172.16.0.0/12 10.0.0.0/8'
+          set openclash.config.enable='0'
+          set openclash.config.operation_mode='fake-ip'
+          set openclash.config.dns_port='7874'
+          set openclash.config.enable_redirect_dns='1'
+          set openclash.config.disable_masq_cache='1'
+          set openclash.config.proxy_mode='rule'
+          set openclash.config.core_type='Meta'
+          set openclash.config.core_version='linux-arm64'
+          EOF
+          for x in network dhcp system firewall openclash; do uci commit "$x"; done
+          for x in mwan3 ddns irqbalance; do [ ! -x /etc/init.d/$x ] || /etc/init.d/$x disable; done
+          exit 0
+          OECEND
+          chmod 755 "$p"; sh -n "$p"
+          p=files/etc/init.d/oecguard
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          #!/bin/sh /etc/rc.common
+          START=98
+          USE_PROCD=1
+          start_service() {
+            umask 077
+            mkdir -p /tmp/oec/data/filters
+            for id in 1 53; do
+              [ -s /tmp/oec/data/filters/$id.txt ] || cp /etc/oec/$id.txt /tmp/oec/data/filters/$id.txt
+            done
+            cfg=/etc/oec/AdGuardHome.yaml
+            if [ ! -s "$cfg" ]; then
+              pw=$(openssl rand -hex 16) || return 1
+              hash=$(printf '%s' "$pw" | /usr/bin/oec-hash) || return 1
+              printf '%s\n' "$pw" >/etc/oec/initial-password
+              cat >"$cfg.tmp" <<EOF
+          http:
+            address: 0.0.0.0:3000
+          users:
+            - name: admin
+              password: '$hash'
+          dns:
+            bind_hosts:
+              - 0.0.0.0
+            port: 3053
+            upstream_dns:
+              - 127.0.0.1:53
+            fallback_dns: []
+            cache_size: 0
+            use_private_ptr_resolvers: false
+          filtering:
+            protection_enabled: true
+            filtering_enabled: true
+            filters_update_interval: 24
+          filters:
+            - enabled: true
+              url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+              name: AdGuard DNS filter
+              id: 1
+            - enabled: true
+              url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt
+              name: AWAvenue
+              id: 53
+          querylog:
+            enabled: true
+            file_enabled: true
+            interval: 24h
+          statistics:
+            enabled: true
+            interval: 24h
+          schema_version: 29
+          EOF
+              mv "$cfg.tmp" "$cfg"
+            fi
+            procd_open_instance dns
+            procd_set_param command /usr/bin/AdGuardHome --no-check-update -c "$cfg" -w /tmp/oec
+            procd_set_param respawn 3600 5 5
+            procd_set_param stderr 1
+            procd_close_instance
+            procd_open_instance watch
+            procd_set_param command /usr/bin/oec-watch
+            procd_set_param respawn
+            procd_close_instance
+          }
+          stop_service() { nft delete table ip oec_dns 2>/dev/null || :; }
+          OECEND
+          chmod 755 "$p"; sh -n "$p"
+          mkdir -p files/usr/bin
+          cat >files/usr/bin/oec-usb-check <<'USBEND'
+          #!/bin/sh
+          echo "OEC11 USB / WAN snapshot"
+          date
+          uptime
+          for dev in /sys/bus/usb/devices/*; do
+            [ "$(cat "$dev/idVendor" 2>/dev/null)" = 0bda ] || continue
+            [ "$(cat "$dev/idProduct" 2>/dev/null)" = 8153 ] || continue
+            echo "$dev"
+            for key in speed bcdDevice power/control power/runtime_status; do
+              echo "$key=$(cat "$dev/$key" 2>/dev/null)"
+            done
+          done
+          ip -s link show eth1
+          ifstatus wan | grep -E '"(up|uptime|pending|code|device)"'
+          dmesg | awk '/intr status -63/{a++} /status -71|[(]-71[)]/{b++} /reset SuperSpeed USB/{c++} /NETDEV WATCHDOG/{d++} END{print "dmesg retained: -63",a+0,"-71",b+0,"USB3 resets incl boot",c+0,"watchdog",d+0}'
+          logread | grep -E 'kern.*(r8152|xhci|USB disconnect|NETDEV WATCHDOG)|CHAP authentication failed|Timeout waiting for PADO' | tail -n 24
+          USBEND
+          chmod 755 files/usr/bin/oec-usb-check
+          sh -n files/usr/bin/oec-usb-check
+          p=files/usr/bin/oec-watch
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          #!/bin/sh
+          trap 'nft delete table ip oec_dns 2>/dev/null; exit 0' TERM INT
+          while :; do
+            if awk -F: '$1=="root" && $2 ~ /^\$/ {ok=1} END{exit !ok}' /etc/shadow && [ "$(uci -q get firewall.oec_admin.enabled)" = 0 ] && [ ! -f /etc/oec/admin-ready ]; then
+              uci set firewall.oec_admin.enabled=1
+              uci commit firewall
+              /etc/init.d/firewall reload && touch /etc/oec/admin-ready
+            fi
+            dev=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device')
+            old=$(nft list table ip oec_dns 2>/dev/null)
+            case "$dev" in ''|*[!a-zA-Z0-9._-]*) dev=;; esac
+            if [ -n "$dev" ] && dig +time=2 +tries=1 @127.0.0.1 -p 3053 localhost A | grep -q 'status: NOERROR'; then
+              if ! echo "$old" | grep -Fq "iifname \"$dev\""; then
+                [ -z "$old" ] || nft delete table ip oec_dns
+                nft -f - <<EOF
+          table ip oec_dns {
+           chain lan_dns {
+            type nat hook prerouting priority -110; policy accept;
+            iifname "$dev" meta l4proto {tcp, udp} th dport 53 counter redirect to :3053
+           }
+          }
+          EOF
+              fi
+            elif [ -n "$old" ]; then nft delete table ip oec_dns; fi
+            { date; ip route show default; for n in eth0 eth1; do echo "$n"; for k in carrier speed carrier_changes; do cat /sys/class/net/$n/$k 2>/dev/null; done; done; pidof AdGuardHome; pidof clash; } >/tmp/oec/status
+            sleep 15
+          done
+          OECEND
+          chmod 755 "$p"; sh -n "$p"
+          p=files/usr/bin/oec-status
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          #!/bin/sh
+          cat /tmp/sysinfo/model
+          uptime
+          free
+          df -h /overlay
+          cat /proc/partitions
+          for f in /sys/class/thermal/thermal_zone*/temp /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq; do [ ! -r "$f" ] || echo "$f $(cat "$f")"; done
+          lsusb
+          lsusb -t
+          for i in eth0 eth1; do
+            echo "$i"
+            ethtool -i "$i"
+            ethtool "$i" | grep -E 'Speed|Duplex|Link detected'
+            echo "Carrier changes: $(cat /sys/class/net/$i/carrier_changes)"
+          done
+          cat /tmp/oec/status
+          /usr/bin/oec-usb-check
+          nft list table ip oec_dns
+          OECEND
+          chmod 755 "$p"; sh -n "$p"
+          p=files/www/luci-static/resources/view/oec.js
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          'use strict';
+          'require view';
+          'require fs';
+          'require poll';
+          return view.extend({
+           render:function(){
+           var box=E('pre',{},['读取中']);
+           poll.add(function(){return fs.exec('/usr/bin/oec-status',[]).then(function(r){box.textContent=r.stdout;});},10);
+           return E('div',{},[E('h2',{},['OEC 11 · 硬件与网络']),box]);
+           },handleSave:null,handleSaveApply:null,handleReset:null
+          });
+          OECEND
+          
+          p=files/usr/share/luci/menu.d/oec.json
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          {"admin/status/oec":{"title":"OEC","order":15,"action":{"type":"view","path":"oec"},"depends":{"acl":["oec"]}}}
+          OECEND
+          
+          p=files/usr/share/rpcd/acl.d/oec.json
+          mkdir -p "$(dirname "$p")"
+          cat >"$p" <<'OECEND'
+          {"oec":{"description":"OEC status","read":{"ubus":{"file":["exec"]},"file":{"/usr/bin/oec-status":["exec"]}}}}
+          OECEND
+          
+
+      - name: Vendor and verify ARM64 binaries and filter lists
+        run: |
+          set -euo pipefail
+          cd openwrt
+          mkdir -p files/etc/openclash/core files/etc/oec files/usr/bin
+          oc=files/etc/openclash
+          get() { curl --retry 4 -fsSL "$1" -o "$2"; test -s "$2"; }
+          release() {
+            get "https://api.github.com/repos/$1/releases/latest" /tmp/release.json
+            url=$(jq -er --arg pat "$2" '[.assets[] | select(.name|test($pat))][0].browser_download_url' /tmp/release.json)
+            hash=$(jq -er --arg url "$url" '.assets[]|select(.browser_download_url==$url)|.digest|select(startswith("sha256:"))' /tmp/release.json)
+            get "$url" /tmp/asset
+            echo "${hash#sha256:}  /tmp/asset" | sha256sum -c -
+            echo "$url $hash" >> files/etc/oec/versions
+          }
+          release MetaCubeX/mihomo '^mihomo-linux-arm64-v[0-9.]+[.]gz$'
+          gzip -dc /tmp/asset > "$oc/core/clash_meta"
+          release AdguardTeam/AdGuardHome '^AdGuardHome_linux_arm64[.]tar[.]gz$'
+          tar -xzOf /tmp/asset --wildcards "*/AdGuardHome" > files/usr/bin/AdGuardHome
+          chmod 755 files/usr/bin/AdGuardHome "$oc/core/clash_meta"
+          for f in files/usr/bin/AdGuardHome "$oc/core/clash_meta"; do file "$f" | grep aarch64; done
+          for f in geoip.dat geosite.dat country.mmdb; do
+            target="$f"; if [ "$f" = country.mmdb ]; then target=Country.mmdb; fi
+            get "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$f" "$oc/$target"
+          done
+          for id in 1 53; do
+            get "https://adguardteam.github.io/HostlistsRegistry/assets/filter_$id.txt" "files/etc/oec/$id.txt"
+            grep -q '^||' "files/etc/oec/$id.txt"
+          done
+          git -C /tmp/ocsrc rev-parse HEAD >> files/etc/oec/versions
+          sha256sum files/etc/oec/*.txt "$oc"/*dat "$oc"/*mmdb >> files/etc/oec/versions
+          out=$PWD/files/usr/bin
+          mkdir -p /tmp/oec-auth && cd /tmp/oec-auth
+          go mod init oec.local/auth
+          go get golang.org/x/crypto@v0.36.0
+          cat > main.go <<'EOF'
+          package main
+          import("os";"fmt";"io";"golang.org/x/crypto/bcrypt")
+          func main(){p,e:=io.ReadAll(os.Stdin);if e!=nil||len(p)<12{os.Exit(1)};h,e:=bcrypt.GenerateFromPassword(p,10);if e!=nil{os.Exit(1)};fmt.Print(string(h))}
+          EOF
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$out/oec-hash" .
+
+      - name: Configure firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          cat > .config <<'EOF'
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_rockchip_armv8_DEVICE_onething_oec=y
+
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_ROOTFS_PARTSIZE=256
+
+          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+          CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_luci-app-nlbwmon=y
+          CONFIG_PACKAGE_nlbwmon=y
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_etherwake=y
+          CONFIG_PACKAGE_luci-app-statistics=y
+          CONFIG_PACKAGE_collectd-mod-cpu=y
+          CONFIG_PACKAGE_collectd-mod-memory=y
+          CONFIG_PACKAGE_collectd-mod-interface=y
+          CONFIG_PACKAGE_collectd-mod-load=y
+          CONFIG_PACKAGE_collectd-mod-thermal=y
+          CONFIG_PACKAGE_collectd-mod-rrdtool=y
+          CONFIG_PACKAGE_rrdtool1=y
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_ddns-scripts=y
+          CONFIG_PACKAGE_luci-app-mwan3=y
+          CONFIG_PACKAGE_mwan3=y
+          CONFIG_PACKAGE_irqbalance=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-nls-cp437=y
+          CONFIG_PACKAGE_kmod-nls-iso8859-1=y
+          CONFIG_PACKAGE_kmod-nls-utf8=y
+          CONFIG_PACKAGE_ppp-mod-pppoe=y
+          CONFIG_PACKAGE_odhcp6c=y
+          CONFIG_PACKAGE_odhcpd-ipv6only=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_mtr=y
+          CONFIG_PACKAGE_traceroute=y
+          CONFIG_PACKAGE_bind-dig=y
+          CONFIG_PACKAGE_tcpdump=y
+          CONFIG_PACKAGE_iftop=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_arp-scan=y
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_openssl-util=y
+          CONFIG_PACKAGE_ss=y
+          CONFIG_PACKAGE_conntrack=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_gzip=y
+          CONFIG_PACKAGE_fdisk=y
+          CONFIG_PACKAGE_parted=y
+          CONFIG_PACKAGE_lsblk=y
+          CONFIG_PACKAGE_blkid=y
+          CONFIG_PACKAGE_losetup=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_resize2fs=y
+          CONFIG_PACKAGE_zoneinfo-asia=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-nft-nat=y
+          CONFIG_PACKAGE_ruby-openssl=y
+          CONFIG_PACKAGE_ruby-digest=y
+          CONFIG_PACKAGE_ruby-base64=y
+          CONFIG_PACKAGE_ruby-psych=y
+          CONFIG_PACKAGE_luci-lib-base=y
+          CONFIG_PACKAGE_luci-lib-ip=y
+          CONFIG_PACKAGE_luci-lib-jsonc=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-statistics-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-nlbwmon-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-mwan3-zh-cn=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+
+          # OpenClash (nftables mode) dependencies.
+          # Official repo kmods do not match this custom kernel, so kernel
+          # modules must be built into the firmware.
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-netlink-diag=y
+          CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          # CONFIG_PACKAGE_ip-tiny is not set
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_bash=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ruby=y
+          CONFIG_PACKAGE_ruby-yaml=y
+          CONFIG_PACKAGE_unzip=y
+          EOF
+
+          make defconfig
+
+          if grep -Eq '^CONFIG_PACKAGE_(zerotier|kmod-rtw88-8822bu|ttyd|luci-app-ttyd|sqm-scripts|luci-app-sqm)=y$' .config; then
+            echo "Unexpected package in OEC configuration"
+            exit 1
+          fi
+
+          for package in \
+            kmod-usb-net-rtl8152 \
+            kmod-usb-net-asix-ax88179 \
+            kmod-usb-net-cdc-ncm \
+            luci-app-openclash bind-dig luci luci-i18n-base-zh-cn \
+            kmod-tun kmod-wireguard wireguard-tools \
+            luci-proto-wireguard \
+            block-mount kmod-fs-ext4 kmod-fs-vfat \
+            kmod-nft-tproxy kmod-inet-diag kmod-netlink-diag \
+            kmod-nf-conntrack-netlink \
+            dnsmasq-full ip-full bash curl ruby ruby-yaml unzip; do
+
+            grep -Fxq "CONFIG_PACKAGE_${package}=y" .config || {
+              echo "MISSING PACKAGE: ${package}"
+              exit 1
+            }
+          done
+
+          grep -Fxq \
+            'CONFIG_TARGET_rockchip_armv8_DEVICE_onething_oec=y' .config
+
+          # Conflicting providers must be gone, otherwise the image fails late.
+          if grep -Fxq 'CONFIG_PACKAGE_dnsmasq=y' .config; then
+            echo "CONFLICT: dnsmasq is still enabled"; exit 1
+          fi
+          if grep -Fxq 'CONFIG_PACKAGE_ip-tiny=y' .config; then
+            echo "CONFLICT: ip-tiny is still enabled"; exit 1
+          fi
+
+          echo "OEC configuration verified"
+
+      - name: Build tools
+        run: |
+          cd openwrt
+          make -j2 tools/install
+
+      - name: Build toolchain
+        run: |
+          cd openwrt
+          make -j2 toolchain/install
+
+      - name: Prepare Linux kernel
+        run: |
+          cd openwrt
+          make -j2 target/linux/prepare
+
+      - name: Integrate OEC device tree
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Must be the TARGET kernel tree (used by the image build), not the
+          # toolchain headers tree, which also contains an identical path.
+          KDIR=$(find openwrt/build_dir -type d \
+            -path '*/build_dir/target-*/linux-*/linux-*/arch/arm64/boot/dts/rockchip' \
+            | sort | sed -n '1p')
+
+          test -n "$KDIR"
+          case "$KDIR" in
+            openwrt/build_dir/target-*) ;;
+            *) echo "WRONG KERNEL TREE: $KDIR"; exit 1 ;;
+          esac
+          test -f "$KDIR/Makefile"
+
+          cp project/files/rk3566-onething-edge-cube.dts "$KDIR/"
+          test -s "$KDIR/rk3566-onething-edge-cube.dts"
+
+          if ! grep -Fq 'rk3566-onething-edge-cube.dtb' "$KDIR/Makefile"; then
+            printf '%s\n' \
+              'dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3566-onething-edge-cube.dtb' \
+              >> "$KDIR/Makefile"
+          fi
+
+          echo "OEC DTS integrated: $KDIR"
+
+      - name: Build complete OpenWrt
+        run: |
+          cd openwrt
+          make -j3 || make -j1 V=s
+
+      - name: Collect and verify firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          KERNEL=$(find openwrt/build_dir -type f \
+            -path '*/linux-*/arch/arm64/boot/Image' \
+            -print -quit)
+
+          DTB=$(find openwrt/build_dir -type f \
+            -name 'rk3566-onething-edge-cube.dtb' \
+            -print -quit)
+
+          ROOTFS=$(find openwrt/build_dir -type f \
+            -name 'root.squashfs' \
+            -print -quit)
+
+          test -n "$KERNEL" && test -s "$KERNEL"
+          test -n "$DTB" && test -s "$DTB"
+          test -n "$ROOTFS" && test -s "$ROOTFS"
+
+          mkdir -p output
+
+          cp "$KERNEL" output/kernel.img
+          cp "$DTB" output/rockchip.dtb
+          cp "$ROOTFS" output/rootfs.squashfs
+          cp openwrt/.config output/build.config
+
+          kmagic=$(dd if=output/kernel.img bs=1 skip=56 count=4 \
+            2>/dev/null | od -An -tx1 | tr -d ' \n')
+
+          dmagic=$(od -An -tx1 -N4 output/rockchip.dtb | tr -d ' \n')
+          smagic=$(od -An -tx1 -N4 output/rootfs.squashfs | tr -d ' \n')
+
+          test "$kmagic" = '41524d64'
+          test "$dmagic" = 'd00dfeed'
+          test "$smagic" = '68737173'
+
+          test $(($(stat -c%s output/kernel.img) + \
+            $(stat -c%s output/rockchip.dtb))) -le 67108864
+
+          test "$(stat -c%s output/rootfs.squashfs)" -le 268435456
+
+          cp openwrt/files/etc/oec/versions output/
+          echo "Components only. No GPT, ENV or boot image. Do not flash." > output/README.txt
+          node=/usb@fd000000
+          base=output/rockchip.dtb
+          test "$(fdtget "$base" "$node" status)" = okay
+          test "$(fdtget "$base" "$node" dr_mode)" = host
+          test "$(fdtget "$base" "$node" phy-names)" = "usb2-phy usb3-phy"
+          read -r usb2 usb3 mode <<<"$(fdtget -t x "$base" "$node" phys)"
+          test -n "$usb2" && test -n "$mode"
+          alt=output/test-only-usb2.dtb
+          cp "$base" "$alt"
+          fdtput -t s "$alt" "$node" maximum-speed high-speed
+          fdtput -t x "$alt" "$node" phys "$usb2"
+          fdtput -t s "$alt" "$node" phy-names usb2-phy
+          test "$(fdtget -t x "$alt" "$node" phys)" = "$usb2"
+          test "$(fdtget "$alt" "$node" maximum-speed)" = high-speed
+          test "$(fdtget "$alt" "$node" phy-names)" = usb2-phy
+          cmp "$base" "$DTB"
+          echo "Default rockchip.dtb retains USB3. Alternative test-only-usb2.dtb targets 480 Mb/s. Verify eth1 USB speed with oec-usb-check. Use exactly one DTB when packaging. No flash-ready image." >>output/README.txt
+          git -C openwrt rev-parse HEAD >>output/versions
+          git -C /tmp/ocsrc rev-parse HEAD >>output/versions
+          sha256sum output/* > output/SHA256SUMS
+
+          echo "===== OEC FIRMWARE ====="
+          ls -lh output/
+
+      - name: Upload OEC firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: OEC11-components-NOT-FLASHABLE
+          path: output/
+          if-no-files-found: error
+          retention-days: 30
